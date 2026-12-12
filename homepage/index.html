@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Helios</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='5' fill='%23E88C2A'/></svg>">
+<style>
+  :root { --bg:#0A0A0F; --text:#D6D0C6; --head:#F2EDE4; --glow:#E88C2A; --quiet:#8F8F9C; --line:#26262F;
+          --serif:"Source Serif 4","Source Serif Pro",Charter,Georgia,serif }
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  body { margin:0; background:var(--bg); color:var(--text); font:18px/1.55 var(--serif) }
+  main { max-width:46rem; margin:0 auto; padding:clamp(2.5rem,9vw,6rem) 1.4rem 5rem }
+  h1 { font-weight:300; font-size:clamp(42px,11vw,68px); line-height:1.05; color:var(--head); margin:0 0 1rem }
+  h2 { font-weight:400; font-size:28px; line-height:1.2; color:var(--head); margin:4.5rem 0 .5rem }
+  p { margin:.4rem 0 1.2rem; max-width:36rem }
+  a { color:inherit; text-decoration-color:var(--glow); text-underline-offset:.22em; text-decoration-thickness:1px }
+  a:hover { color:var(--glow) }
+  :focus-visible { outline:2px solid var(--glow); outline-offset:4px }
+  ul { list-style:none; margin:0; padding:0 }
+  .places li { padding:.75rem 0; border-top:1px solid var(--line); display:grid; grid-template-columns:13rem 1fr; gap:0 1.2rem }
+  .places a { font-size:22px; line-height:1.3; color:var(--head) }
+  .places span { color:var(--quiet); align-self:center }
+  code { font-family:ui-monospace,Consolas,monospace; font-size:16px; color:var(--head) }
+
+  .who { display:inline-flex; border:1px solid var(--line); border-radius:2px; margin:.6rem 0 1.6rem }
+  .who label { cursor:pointer }
+  .who input { position:absolute; opacity:0 }
+  .who span { display:block; padding:.6rem 1.1rem; color:var(--quiet) }
+  .who input:checked + span { background:var(--glow); color:var(--bg) }
+  .who input:focus-visible + span { outline:2px solid var(--glow); outline-offset:3px }
+  .things li { display:flex; gap:1rem; align-items:baseline; padding:.32rem 0; transition:color .5s }
+  .things li::before { content:""; flex:none; width:.55rem; height:.55rem; border-radius:50%; background:var(--glow);
+                       box-shadow:0 0 14px 2px rgba(232,140,42,.6); transition:all .5s }
+  .things li.dark { color:var(--quiet) }
+  .things li.dark::before { background:transparent; box-shadow:inset 0 0 0 1px var(--quiet) }
+  .things small { font-size:16px; color:var(--quiet) }
+  #count { min-height:1.6em; margin-top:1rem; color:var(--head) }
+  @media (max-width:34rem) { .places li { grid-template-columns:1fr } .things li { flex-wrap:wrap; gap:.2rem .8rem } }
+  @media (prefers-reduced-motion:reduce) { * { transition:none !important } }
+</style>
+
+<main>
+  <h1>Helios</h1>
+  <p>Everything here runs on your own machine.</p>
+
+  <ul class="places" id="places">
+    <li><a data-port="8000" href="#">Documents</a><span>Scans and PDFs, searchable, in Paperless</span></li>
+    <li><a data-port="3000" href="#">Charts</a><span>Your numbers over time, in Grafana</span></li>
+    <li hidden><a data-port="8080" data-add="ai" href="#">Chat</a><span>A model that runs here, in Open WebUI</span></li>
+    <li hidden><a data-port="8083" data-add="library" href="#">Books</a><span>Your library, in Calibre</span></li>
+    <li hidden><a data-port="9283" data-add="household" href="#">House</a><span>Groceries and chores, in Grocy</span></li>
+    <li hidden><a data-port="8384" data-add="sync" href="#">Sync</a><span>Notes on all your devices, with Syncthing</span></li>
+  </ul>
+
+  <h2>Who can see what</h2>
+  <p>Everything Helios keeps has a tier: open, local or none. Pick who's asking, and see which of the sample things they'd find.</p>
+  <div class="who" role="radiogroup" aria-label="Who's asking">
+    <label><input type="radio" name="who" value="cloud" checked><span>A model in the cloud</span></label>
+    <label><input type="radio" name="who" value="home"><span>A model at home</span></label>
+  </div>
+  <ul class="things" id="things">
+    <li data-tier="open">A bicycle pump manual <small>open</small></li>
+    <li data-tier="open">Films you watched <small>open</small></li>
+    <li data-tier="local">A note about a friend <small>local</small></li>
+    <li data-tier="local">What you spent on groceries <small>local</small></li>
+    <li data-tier="local">A note you never tagged <small>local, to be safe</small></li>
+    <li data-tier="none">A letter from a clinic <small>none</small></li>
+    <li data-tier="none">Your journal <small>none</small></li>
+  </ul>
+  <p id="count" aria-live="polite"></p>
+  <p>This list is only a drawing. To ask the real servers, run <code>./helios demo</code>.</p>
+
+  <section id="more" hidden>
+    <h2>Not turned on</h2>
+    <p>Each of these is one command away.</p>
+    <ul class="places" id="off"></ul>
+  </section>
+</main>
+
+<script>
+  const url = port => `${location.protocol}//${location.hostname}:${port}/`;
+  const all = [...document.querySelectorAll("[data-port]")];
+  for (const a of all) a.href = url(a.dataset.port);
+
+  // An add-on is on if something answers at its port.
+  for (const a of all.filter(a => a.dataset.add)) {
+    fetch(a.href, { mode: "no-cors", signal: AbortSignal.timeout(4000) }).then(
+      () => { a.closest("li").hidden = false; },
+      () => {
+        const li = document.createElement("li"), code = document.createElement("code"), what = document.createElement("span");
+        code.textContent = `./helios add ${a.dataset.add}`;
+        what.textContent = a.nextElementSibling.textContent;
+        li.append(code, what);
+        document.getElementById("off").append(li);
+        document.getElementById("more").hidden = false;
+      });
+  }
+
+  const sees = { cloud: ["open"], home: ["open", "local"] };
+  const things = [...document.querySelectorAll("#things li")];
+  function show() {
+    const who = document.querySelector("[name=who]:checked").value;
+    for (const li of things) li.classList.toggle("dark", !sees[who].includes(li.dataset.tier));
+    const n = things.filter(li => !li.classList.contains("dark")).length;
+    document.getElementById("count").textContent = `It can find ${n} of these ${things.length}.`;
+  }
+  document.querySelector(".who").addEventListener("change", show);
+  show();
+</script>
+</html>

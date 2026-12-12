@@ -1,0 +1,4 @@
+Bicycle pump manual
+
+Screw the kestrel valve on by hand, then pump to the number printed on the tire.
+This sample document is tagged ai-open.

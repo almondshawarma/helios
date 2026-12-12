@@ -1,0 +1,8 @@
+# Run the local model on an NVIDIA card. Needs the NVIDIA Container Toolkit.
+# To use it, put this in .env:  COMPOSE_FILE=compose.yaml:compose.gpu.yaml
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]

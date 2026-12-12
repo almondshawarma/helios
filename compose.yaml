@@ -1,0 +1,240 @@
+# Helios. Start it with ./helios up, which also makes your passwords.
+#
+# The core is everything without a `profiles:` line. The rest are add-ons: ./helios add ai
+name: ${HELIOS_PROJECT:-helios-starter}
+
+x-server: &server
+  build: { context: ., dockerfile: server/Dockerfile }
+  image: ${HELIOS_PROJECT:-helios-starter}-server
+  user: "${PUID:-1000}:${PGID:-1000}"
+
+x-server-env: &server-env
+  PAPERLESS_PASSWORD: ${ADMIN_PASSWORD:?run ./helios up, which makes one}
+  INFLUX_TOKEN: ${INFLUX_TOKEN:?run ./helios up, which makes one}
+  HELIOS_DEFAULT_TIER: ${HELIOS_DEFAULT_TIER:-local}
+  HELIOS_FOLDER_TIERS: ${HELIOS_FOLDER_TIERS:-}
+  HELIOS_MEDIA_TIER: ${HELIOS_MEDIA_TIER:-open}
+  HELIOS_EXPENSES_TIER: ${HELIOS_EXPENSES_TIER:-local}
+  HELIOS_HEALTH_TIER: ${HELIOS_HEALTH_TIER:-local}
+  HELIOS_HOSTS: ${HELIOS_BIND:-127.0.0.1},${HELIOS_HOSTS:-}
+
+x-read-only: &read-only
+  - ${HELIOS_DATA:-./data}/notes:/notes:ro
+  - ${HELIOS_DATA:-./data}/ledger:/ledger:ro
+
+x-server-health: &server-health
+  test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8091), 3)"]
+  interval: 5s
+  timeout: 5s
+  retries: 12
+
+services:
+  # ---------- the front page ----------
+  homepage:
+    image: nginx:1.30.9-alpine
+    restart: unless-stopped
+    ports: ["${HELIOS_BIND:-127.0.0.1}:8090:80"]
+    volumes: ["./homepage:/usr/share/nginx/html:ro"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/"]
+      interval: 5s
+      retries: 12
+
+  # ---------- what AI models talk to ----------
+  mcp:                        # for a model in the cloud: `open` only
+    <<: *server
+    restart: unless-stopped
+    depends_on: { init: { condition: service_completed_successfully } }
+    environment: { <<: *server-env, HELIOS_VISIBLE_TIERS: open }
+    volumes: *read-only
+    ports: ["${HELIOS_BIND:-127.0.0.1}:8091:8091"]
+    healthcheck: *server-health
+
+  mcp-local:                  # for a model on this machine: `open` and `local`. Never give this one a port.
+    <<: *server
+    restart: unless-stopped
+    depends_on: { init: { condition: service_completed_successfully } }
+    environment: { <<: *server-env, HELIOS_VISIBLE_TIERS: "open,local" }
+    volumes: *read-only
+    healthcheck: *server-health
+
+  init:                       # runs once at each start, then stops
+    <<: *server
+    command: ["python", "seed.py"]
+    depends_on:
+      paperless: { condition: service_healthy }
+      influxdb: { condition: service_healthy }
+    environment: { <<: *server-env, HELIOS_SAMPLE_DATA: "${HELIOS_SAMPLE_DATA:-yes}" }
+    volumes:
+      - ${HELIOS_DATA:-./data}/notes:/notes
+      - ${HELIOS_DATA:-./data}/ledger:/ledger
+
+  tools:                      # ./helios check, demo, import and clear-samples
+    <<: *server
+    profiles: [tools]
+    environment: *server-env
+    volumes:
+      - ${HELIOS_DATA:-./data}/notes:/notes
+      - ${HELIOS_DATA:-./data}/ledger:/ledger
+      - ${HELIOS_DATA:-./data}/import:/import:ro
+
+  # ---------- documents ----------
+  paperless:
+    image: ghcr.io/paperless-ngx/paperless-ngx:3.5.1
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+      broker: { condition: service_healthy }
+    ports: ["${HELIOS_BIND:-127.0.0.1}:8000:8000"]
+    environment:
+      PAPERLESS_REDIS: redis://broker:6379
+      PAPERLESS_DBENGINE: postgresql
+      PAPERLESS_DBHOST: db
+      PAPERLESS_DBPASS: ${POSTGRES_PASSWORD:?run ./helios up, which makes one}
+      PAPERLESS_SECRET_KEY: ${PAPERLESS_SECRET_KEY:?run ./helios up, which makes one}
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      PAPERLESS_TIME_ZONE: ${TZ:-UTC}
+      USERMAP_UID: ${PUID:-1000}
+      USERMAP_GID: ${PGID:-1000}
+    volumes:
+      - paperless-data:/usr/src/paperless/data
+      - paperless-media:/usr/src/paperless/media
+      - ${HELIOS_DATA:-./data}/consume:/usr/src/paperless/consume
+
+  db:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: paperless
+      POSTGRES_USER: paperless
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: ["postgres:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperless -h 127.0.0.1"]
+      interval: 5s
+      retries: 24
+
+  broker:
+    image: valkey/valkey:9.0-alpine
+    restart: unless-stopped
+    volumes: ["broker:/data"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      retries: 12
+
+  # ---------- numbers over time, and charts ----------
+  influxdb:
+    image: influxdb:2.10.3-alpine
+    restart: unless-stopped
+    ports: ["${HELIOS_BIND:-127.0.0.1}:8086:8086"]
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${ADMIN_PASSWORD}
+      DOCKER_INFLUXDB_INIT_ORG: helios
+      DOCKER_INFLUXDB_INIT_BUCKET: health
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN}
+    volumes: ["influxdb:/var/lib/influxdb2", "influxdb-config:/etc/influxdb2"]
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 5s
+      retries: 24
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    restart: unless-stopped
+    depends_on: { init: { condition: service_completed_successfully } }
+    ports: ["${HELIOS_BIND:-127.0.0.1}:3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      GF_PLUGINS_PREINSTALL: frser-sqlite-datasource@4.0.10   # not SYNC, so Grafana starts even if this download fails
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/helios/dashboards/overview.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      INFLUX_TOKEN: ${INFLUX_TOKEN}
+    volumes:
+      - grafana:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/helios/dashboards:ro
+      - ${HELIOS_DATA:-./data}/ledger:/ledger:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      retries: 24
+      start_period: 60s
+
+  # ---------- add-ons ----------
+  ollama:                     # ./helios add ai
+    image: ollama/ollama:0.40.21
+    profiles: [ai]
+    restart: unless-stopped
+    volumes: ["ollama:/root/.ollama"]
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.14.0
+    profiles: [ai]
+    restart: unless-stopped
+    depends_on: [ollama]
+    ports: ["${HELIOS_BIND:-127.0.0.1}:8080:8080"]
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      ENABLE_OPENAI_API: "false"                    # cloud models stay off, since this chat can see `local` records
+      EMBEDDING_MODEL_AUTO_UPDATE: "false"
+      # Gives the model at home its tools. Only the admin account can use them.
+      TOOL_SERVER_CONNECTIONS: >-
+        [{"type": "mcp", "url": "http://mcp-local:8091/mcp", "path": "", "auth_type": "none", "key": "",
+          "config": {"enable": true}, "info": {"id": "helios", "name": "Helios", "description": "Your own things"}}]
+    volumes: ["open-webui:/app/backend/data"]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "-o", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      retries: 6
+      start_period: 600s      # it downloads a few things of its own the first time
+
+  calibre:                    # ./helios add library
+    image: crocodilestick/calibre-web-automated:v4.0.8
+    profiles: [library]
+    restart: unless-stopped
+    ports: ["${HELIOS_BIND:-127.0.0.1}:8083:8083"]
+    environment: { PUID: "${PUID:-1000}", PGID: "${PGID:-1000}", TZ: "${TZ:-UTC}" }
+    volumes:
+      - calibre-config:/config
+      - calibre-library:/calibre-library
+      - ${HELIOS_DATA:-./data}/books:/cwa-book-ingest
+
+  grocy:                      # ./helios add household
+    image: lscr.io/linuxserver/grocy:v4.7.1-ls354
+    profiles: [household]
+    restart: unless-stopped
+    ports: ["${HELIOS_BIND:-127.0.0.1}:9283:80"]
+    environment: { PUID: "${PUID:-1000}", PGID: "${PGID:-1000}", TZ: "${TZ:-UTC}" }
+    volumes: ["grocy:/config"]
+
+  syncthing:                  # ./helios add sync
+    image: syncthing/syncthing:2.2.0
+    profiles: [sync]
+    restart: unless-stopped
+    ports:
+      - "${HELIOS_BIND:-127.0.0.1}:8384:8384"
+      - "${HELIOS_BIND:-127.0.0.1}:22000:22000/tcp"
+      - "${HELIOS_BIND:-127.0.0.1}:22000:22000/udp"
+    environment: { PUID: "${PUID:-1000}", PGID: "${PGID:-1000}" }
+    volumes:
+      - syncthing:/var/syncthing
+      - ${HELIOS_DATA:-./data}/notes:/notes
+
+volumes:
+  paperless-data:
+  paperless-media:
+  postgres:
+  broker:
+  influxdb:
+  influxdb-config:
+  grafana:
+  ollama:
+  open-webui:
+  calibre-config:
+  calibre-library:
+  grocy:
+  syncthing:

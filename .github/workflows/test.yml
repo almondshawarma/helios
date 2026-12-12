@@ -1,0 +1,43 @@
+# Every push: a brand-new machine clones this repo and tries to run it, the way a stranger would.
+name: test
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: pip install -r server/requirements.txt pytest
+      - run: python -m pytest -q server/tests
+      - run: bash -n helios
+
+  stranger:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start it
+        timeout-minutes: 15
+        run: ./helios up
+      - name: Make sure nothing private gets out
+        run: ./helios check
+      - run: ./helios demo
+      - name: Back it up, lose everything, and bring it back
+        run: |
+          sha256sum data/ledger/helios.db "data/notes/Sample notes/Start here.md" > /tmp/before
+          ./helios backup
+          mv backups/*.tar.gz /tmp/backup.tar.gz
+          docker compose down -v
+          rm -rf .env data
+          ./helios restore /tmp/backup.tar.gz
+          sha256sum -c /tmp/before
+          ./helios check
+      - name: What went wrong
+        if: failure()
+        run: |
+          docker compose ps --all
+          docker compose logs --tail 60

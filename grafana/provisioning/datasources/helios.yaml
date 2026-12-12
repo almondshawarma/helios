@@ -1,0 +1,15 @@
+apiVersion: 1
+datasources:
+  - name: InfluxDB
+    uid: influxdb
+    type: influxdb
+    access: proxy
+    url: http://influxdb:8086
+    isDefault: true
+    jsonData: { version: Flux, organization: helios, defaultBucket: health }
+    secureJsonData: { token: $INFLUX_TOKEN }
+  - name: Ledger
+    uid: ledger
+    type: frser-sqlite-datasource
+    access: proxy
+    jsonData: { path: /ledger/helios.db }      # mounted read-only

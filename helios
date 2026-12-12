@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Run Helios. ./helios on its own lists what it can do.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+ADDONS="ai library household sync"
+BACKUP_IMAGE=valkey/valkey:9.0-alpine         # already downloaded, and has tar
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf '%s\n' "$*" >&2; exit 1; }
+rand() { od -An -N24 -tx1 /dev/urandom | tr -d ' \n'; }
+get()  { [ -f .env ] && sed -n "s/^$1=//p" .env | tail -n 1 || true; }
+
+put() {                                       # set one value in .env
+  local tmp; tmp=$(mktemp)
+  awk -v k="$1" -v v="$2" 'BEGIN{done=0} index($0,k"=")==1 {print k"="v; done=1; next} {print} END{if(!done) print k"="v}' .env >"$tmp"
+  cat "$tmp" >.env; rm -f "$tmp"
+}
+
+data_dir() { local d; d=$(get HELIOS_DATA); say "${d:-./data}"; }
+project()  { local p; p=$(get HELIOS_PROJECT); say "${HELIOS_PROJECT:-${p:-helios-starter}}"; }
+volumes()  { docker volume ls -q --filter "label=com.docker.compose.project=$(project)"; }
+
+need_docker() {
+  command -v docker >/dev/null || die "Helios needs Docker: https://docs.docker.com/engine/install/"
+  docker compose version >/dev/null 2>&1 || die "Helios needs the Docker Compose plugin: https://docs.docker.com/compose/install/"
+  docker info >/dev/null 2>&1 || die "Docker isn't running, or you don't have permission to use it."
+}
+need_env() { [ -f .env ] || die "Start Helios first, with ./helios up"; }
+
+make_env() {
+  ( umask 077; cp .env.example .env ); chmod 600 .env
+  local key
+  for key in ADMIN_PASSWORD POSTGRES_PASSWORD PAPERLESS_SECRET_KEY INFLUX_TOKEN; do put "$key" "$(rand)"; done
+  if [ "$(id -u)" = 0 ]; then put PUID 1000; put PGID 1000; else put PUID "$(id -u)"; put PGID "$(id -g)"; fi
+  say "Made your passwords. They're in .env, and only you can read it."
+}
+
+make_folders() {
+  local d; d=$(data_dir)
+  mkdir -p "$d"/notes "$d"/ledger "$d"/consume "$d"/import "$d"/books
+  [ "$(id -u)" != 0 ] || chown -R 1000:1000 "$d"
+}
+
+up() {
+  need_docker
+  if [ ! -f .env ]; then
+    # New passwords can't open old databases, so don't start over on top of them.
+    [ -z "$(volumes)" ] || die "There's no .env, but an older Helios left its data in Docker. Put its .env back, or
+restore a backup. To throw the old data away for good: (cd / && docker compose -p $(project) down -v)"
+    make_env
+  fi
+  make_folders
+  say "Starting. The first time takes a while, since there's a lot to download."
+  docker compose up -d --build --wait --wait-timeout 900 ||
+    die "Something didn't start. ./helios status shows which part, and ./helios logs <name> shows why."
+  links
+}
+
+links() {
+  local host; host=$(get HELIOS_BIND); host=${host:-127.0.0.1}
+  say ""
+  say "Helios is running: http://$host:8090"
+  say "  Sign in to Paperless or Grafana as admin. The password is the ADMIN_PASSWORD line in .env."
+  say "  See what an AI model can and can't find: ./helios demo"
+}
+
+run_tool() { need_docker; need_env; docker compose --progress quiet run --rm -T tools python "$@"; }
+
+check() {
+  run_tool check.py
+  if docker compose port mcp-local 8091 2>/dev/null | grep -q ':[1-9]'; then
+    die "  FAIL  the local server has a port, so models outside this machine could reach it"
+  fi
+  local bind; bind=$(get HELIOS_BIND); bind=${bind:-127.0.0.1}
+  if docker compose ps --format '{{.Ports}}' | grep -oE '(0\.0\.0\.0|\[::\]):[0-9]+->' | grep -q . && [ "$bind" != 0.0.0.0 ]; then
+    die "  FAIL  something is open to the whole network"
+  fi
+  say "  Ports are only open on $bind."
+}
+
+add() {
+  need_docker; need_env
+  local want=${1:-} have; have=$(get COMPOSE_PROFILES)
+  case " $ADDONS " in *" $want "*) [ -n "$want" ] || die "Which one? $ADDONS" ;; *) die "Add-ons are: $ADDONS" ;; esac
+  case ",$have," in *",$want,"*) ;; *) put COMPOSE_PROFILES "${have:+$have,}$want" ;; esac
+  up
+  if [ "$want" = ai ]; then
+    say "  Now download a model, which is about 5 GB: docker compose exec ollama ollama pull qwen2.5:7b"
+  fi
+}
+
+backup() {
+  need_docker; need_env
+  local file args=() v prefix; prefix=$(project)
+  file="helios-$(date +%Y%m%d-%H%M%S).tar.gz"
+  mkdir -p backups; chmod 700 backups
+  for v in $(volumes); do
+    case $v in *_ollama) ;; *) args+=(-v "$v:/b/volumes/${v#"${prefix}"_}:ro") ;; esac   # models can be downloaded again
+  done
+  [ ${#args[@]} -gt 0 ] || die "There's nothing to back up yet."
+  say "Stopping Helios so nothing changes halfway through."
+  trap 'docker compose up -d --wait >/dev/null 2>&1 || say "It did not start again. Try ./helios up"' EXIT
+  docker compose stop >/dev/null 2>&1
+  docker run --rm --entrypoint sh "${args[@]}" -v "$(cd "$(data_dir)" && pwd):/b/data:ro" -v "$PWD/.env:/b/env:ro" \
+    -v "$PWD/backups:/out" "$BACKUP_IMAGE" -c \
+    "umask 077 && tar czf /out/$file.part -C /b . && tar tzf /out/$file.part >/dev/null && chown $(id -u):$(id -g) /out/$file.part && mv /out/$file.part /out/$file"
+  say "Saved backups/$file ($(du -h "backups/$file" | cut -f1)). It holds every password, so keep it somewhere safe."
+}
+
+restore() {
+  need_docker
+  local file=${1:-} d p v env args=()
+  [ -f "$file" ] || die "Which backup? ./helios restore backups/helios-….tar.gz"
+  [ ! -f .env ] && [ -z "$(volumes)" ] ||
+    die "There's already a Helios here. Restore into a fresh clone, so nothing gets overwritten."
+  env=$(gzip -t "$file" 2>/dev/null && tar xzOf "$file" ./env 2>/dev/null) || die "$file isn't a Helios backup, or it's damaged."
+  ( umask 077; printf '%s
+' "$env" >.env )
+  d=$(data_dir)
+  if [ -d "$d" ] && [ -n "$(ls -A "$d")" ]; then rm -f .env; die "$d already has files in it. Move them first."; fi
+  make_folders
+  docker compose up --no-start --build >/dev/null
+  p=$(project)
+  for v in $(volumes); do args+=(-v "$v:/b/volumes/${v#"${p}"_}"); done
+  docker run --rm -i --entrypoint tar "${args[@]}" -v "$(cd "$d" && pwd):/b/data" "$BACKUP_IMAGE" xzpf - -C /b <"$file" ||
+    die "The backup didn't unpack, so this copy isn't safe to use."
+  up
+}
+
+clear_samples() { run_tool seed.py --clear; }
+
+help() {
+  cat <<EOF
+./helios up                 start, or start again after changing .env
+./helios down               stop, and keep everything
+./helios status             what's running
+./helios logs [name]        what it's saying
+./helios demo               the same questions, asked by a model in the cloud and one at home
+./helios check              make sure nothing private gets out
+./helios import             bring in the CSV files in data/import
+./helios clear-samples      remove the made-up data
+./helios add <add-on>       turn on one of: $ADDONS
+./helios backup             save everything into one file
+./helios restore <file>     bring that file back, in a fresh clone
+EOF
+}
+
+case ${1:-help} in
+  up) up ;;
+  down) need_docker; need_env; docker compose --profile '*' down ;;
+  status) need_docker; need_env; docker compose ps --all ;;
+  logs) need_docker; need_env; shift; docker compose logs --tail 100 "$@" ;;
+  demo) run_tool check.py --demo ;;
+  check) check ;;
+  import) run_tool import_csv.py ;;
+  clear-samples) clear_samples ;;
+  add) shift; add "$@" ;;
+  backup) backup ;;
+  restore) shift; restore "$@" ;;
+  help|-h|--help) help ;;
+  *) help; exit 1 ;;
+esac
